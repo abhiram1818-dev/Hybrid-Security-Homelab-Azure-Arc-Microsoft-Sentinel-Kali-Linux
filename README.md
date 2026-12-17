@@ -1,380 +1,439 @@
-# Hybrid Security Homelab: Azure Arc + Microsoft Sentinel + Kali Linux
+# Hybrid SOC Home Lab — Active Directory, Azure Arc & Microsoft Sentinel
 
-Onboarding on-premises **Windows Server 2025** and **Ubuntu Server** VMs to Microsoft Azure with **Azure Arc**, collecting their logs in **Log Analytics / Microsoft Sentinel**, and validating detections with controlled tests from **Kali Linux**.
+A hands-on hybrid SOC lab built with VMware Workstation and Microsoft Azure. The environment combines Windows Server 2025, Windows 11 Enterprise, Ubuntu Server and Kali Linux with Active Directory, Azure Arc, Azure Monitor Agent (AMA), Data Collection Rules (DCRs), Log Analytics and Microsoft Sentinel.
 
-> ⚠️ All tests in this guide are run only against VMs I own, inside an isolated lab. Never run them against systems you do not have permission to test.
+**Workflow:** Build infrastructure → collect telemetry → generate controlled security events → detect with KQL → investigate alerts/incidents → document findings.
 
-## Overview
-
-Many organisations run some servers on their own premises while managing security from the cloud. This homelab recreates that hybrid setup on a small scale. Two local virtual machines, one Windows and one Linux, are connected to Microsoft Azure using Azure Arc, which lets them appear in the Azure portal and be managed like Azure resources without moving them.
-
-Once connected, each server sends its security logs to a Log Analytics workspace, where Microsoft Sentinel is used to search them, raise alerts and create incidents. A Kali Linux machine then generates controlled test activity, such as port scans and failed logins, to check whether that activity is recorded and detected. The project follows the basic workflow of a SOC analyst: collect, detect, investigate and document.
+> **Safety:** All testing is restricted to virtual machines and accounts owned by me in my isolated lab. Never scan or test systems without explicit authorization.
 
 ## Contents
-
-1. [Objectives](#1-objectives)
+1. [Project overview](#1-project-overview)
 2. [Architecture](#2-architecture)
-3. [Prerequisites](#3-prerequisites)
-4. [Prepare the VMs](#4-prepare-the-vms)
-5. [Prepare Azure](#5-prepare-azure)
-6. [Onboard Windows Server 2025](#6-onboard-windows-server-2025)
-7. [Onboard Ubuntu Server](#7-onboard-ubuntu-server)
-8. [Collect logs](#8-collect-logs)
-9. [Test with Kali Linux](#9-test-with-kali-linux)
-10. [Create alert rules](#10-create-alert-rules)
-11. [Troubleshooting](#11-troubleshooting)
-12. [Cleanup and cost control](#12-cleanup-and-cost-control)
-13. [Results and lessons learned](#13-results-and-lessons-learned)
+3. [Lab inventory](#3-lab-inventory)
+4. [Build the VMware environment](#4-build-the-vmware-environment)
+5. [Configure Active Directory](#5-configure-active-directory)
+6. [Prepare Ubuntu](#6-prepare-ubuntu)
+7. [Prepare Azure](#7-prepare-azure)
+8. [Onboard servers with Azure Arc](#8-onboard-servers-with-azure-arc)
+9. [Configure AMA and DCRs](#9-configure-ama-and-dcrs)
+10. [Generate test telemetry](#10-generate-test-telemetry)
+11. [KQL detection and investigation](#11-kql-detection-and-investigation)
+12. [SOC investigation workflow](#12-soc-investigation-workflow)
+13. [Results and evidence](#13-results-and-evidence)
+14. [Troubleshooting](#14-troubleshooting)
+15. [Security and cost control](#15-security-and-cost-control)
+16. [Skills and future improvements](#16-skills-and-future-improvements)
 
----
+## 1. Project overview
 
-## 1. Objectives
+This project recreates a small hybrid enterprise environment. Local virtual machines run in VMware Workstation, while Azure provides centralized monitoring and SIEM capabilities.
 
-The goal is to understand how a security event travels from a server to an analyst's screen. By the end of the lab, I aim to have the following in place.
+Windows Server 2025 provides Active Directory Domain Services (AD DS) and DNS for the `abhi.tech` lab domain. Windows 11 Enterprise represents a domain workstation. Ubuntu Server provides Linux authentication and system logs. Kali Linux is used only as an authorized testing machine.
 
-- Build a small hybrid environment: local VMs managed from Azure
-- Onboard Windows and Linux servers with Azure Arc
-- Centralise security logs using the Azure Monitor Agent (AMA) and Data Collection Rules (DCR)
-- Generate test activity from Kali and detect it with KQL
+Azure Arc connects supported non-Azure servers to Azure. AMA collects the telemetry selected by DCRs and sends it to Log Analytics. Microsoft Sentinel uses the ingested data for KQL searches, analytics rules, alerts and incident investigation.
+
+### Objectives
+- Build a virtual enterprise network and Windows domain.
+- Configure AD DS, DNS and domain authentication.
+- Prepare Windows and Linux systems for centralized monitoring.
+- Onboard supported servers through Azure Arc.
+- Configure AMA and DCR-based log collection.
+- Validate Windows and Linux telemetry in Log Analytics.
+- Generate controlled security events from Kali Linux.
+- Develop KQL detections and practise SOC triage and investigation.
 
 ## 2. Architecture
 
-All three virtual machines run in VMware Workstation on the same NAT network, so they can reach each other and the servers can also reach the internet. The design has three layers:
-
-- **Local lab:** the Windows and Ubuntu servers act as targets, and Kali Linux acts as the tester.
-- **Connection and collection:** the Azure Connected Machine agent registers each server with Azure Arc over outbound HTTPS (port 443). A Data Collection Rule then installs the Azure Monitor Agent and defines which logs to send.
-- **Detection:** Windows Security events are stored in the `SecurityEvent` table and Linux logs in the `Syslog` table. Microsoft Sentinel queries these tables with KQL and turns matches into alerts and incidents.
-
-Only the two servers are onboarded to Azure. Kali is deliberately left out because it plays the role of the attacker.
-
 ```mermaid
 flowchart LR
-    subgraph LAB["VMware Workstation (NAT network)"]
-        K[Kali Linux<br/>Tester]
-        W[Windows Server 2025<br/>Arc agent + AMA]
-        U[Ubuntu Server<br/>Arc agent + AMA]
-        K -->|test traffic| W
-        K -->|test traffic| U
-    end
-    W -->|HTTPS 443| ARC[Azure Arc]
-    U -->|HTTPS 443| ARC
-    W -->|Security events| LAW[(Log Analytics<br/>Workspace)]
-    U -->|Syslog| LAW
-    LAW --> S[Microsoft Sentinel<br/>Alerts and incidents]
+  subgraph LAB["VMware Workstation — NAT 192.168.78.0/24"]
+    DC["Windows Server 2025<br/>DC01 / AD DS + DNS"]
+    W11["Windows 11 Enterprise<br/>Domain workstation"]
+    UB["Ubuntu Server<br/>abhitech"]
+    K["Kali Linux<br/>Authorized tester"]
+    DC <-->|"Domain services"| W11
+    K -->|"Controlled test activity"| DC
+    K -->|"Controlled test activity"| W11
+    K -->|"Controlled test activity"| UB
+  end
+  DC --> ARC["Azure Arc"]
+  UB --> ARC
+  ARC --> AMA["Azure Monitor Agent"]
+  AMA --> DCR["Data Collection Rules"]
+  DCR --> LAW["Log Analytics<br/>LAW-SOC-LAB"]
+  LAW --> S["Microsoft Sentinel"]
+  S --> DET["KQL detections"]
+  DET --> INC["Alerts / incidents"]
+  INC --> SOC["SOC triage and investigation"]
 ```
 
-| Machine | Role | OS | RAM / Disk (suggested) | IP address |
-|---|---|---|---|---|
-| WIN-SRV01 | Target | Windows Server 2025 | 4 GB / 60 GB | `<WINDOWS_IP>` |
-| UBU-SRV01 | Target | Ubuntu Server 24.04 LTS | 2 GB / 25 GB | `<UBUNTU_IP>` |
-| KALI01 | Tester | Kali Linux | 2 GB / 30 GB | `<KALI_IP>` |
+**Service roles**
+- **Azure Arc:** connects and represents eligible non-Azure servers as Azure resources.
+- **AMA:** collects configured telemetry from onboarded machines.
+- **DCR:** defines which data to collect and its destination.
+- **Log Analytics:** stores and makes ingested telemetry queryable.
+- **Microsoft Sentinel:** provides SIEM analytics, alerts and incident investigation.
 
-**WIN-SRV01** represents a typical company Windows server. It provides logon, account and group change events, which are used to detect password guessing and unauthorised administrator accounts.
+Arc connectivity alone does not mean that security logs are being collected. AMA and correctly associated DCRs are also required.
 
-**UBU-SRV01** represents a Linux server managed over SSH. It provides authentication and firewall logs, which are used to detect failed SSH logins and port scans.
+## 3. Lab inventory
 
-**KALI01** is the testing machine. It runs tools such as Nmap, Hydra and NetExec against the two servers only, to confirm that the monitoring works.
+| Component | Name | Role / configuration |
+|---|---|---|
+| Hypervisor | VMware Workstation | Hosts the lab VMs |
+| Windows Server | `DC01` | Windows Server 2025; Domain Controller |
+| AD domain | `abhi.tech` | AD DS and DNS |
+| Windows client | Windows 11 Enterprise | Domain workstation |
+| Linux server | `abhitech` | Ubuntu Server; `192.168.78.150` |
+| Domain Controller IP | `DC01` | `192.168.78.147` |
+| Kali Linux | Kali VM | Controlled testing machine |
+| Virtual network | VMware NAT | `192.168.78.0/24` |
+| Azure resource group | `RG-SOC-LAB` | Region: `centralindia` |
+| Log Analytics workspace | `LAW-SOC-LAB` | Sentinel-connected workspace |
+| SIEM | Microsoft Sentinel | Detection and investigation |
 
-![Lab VMs in VMware](images/01-lab-vms.png)
+Do not publish passwords, client secrets, access tokens, private keys, subscription credentials or onboarding scripts containing sensitive values. Replace any private or changing IP details before publishing if necessary.
 
-## 3. Prerequisites
+## 4. Build the VMware environment
 
-- Microsoft Azure account with an active subscription
-- Owner or Contributor access on the subscription
-- VMware Workstation (or VirtualBox / Hyper-V)
-- ISO images for Windows Server 2025, Ubuntu Server 24.04 LTS and Kali Linux
-- Internet access from the server VMs (outbound HTTPS, port 443)
+1. Create the Windows Server 2025, Windows 11 Enterprise, Ubuntu Server and Kali Linux VMs.
+2. Attach the lab machines to the same VMware NAT network.
+3. Confirm that each VM receives an address in `192.168.78.0/24`.
+4. Record hostnames, addresses, operating systems and roles.
+5. Verify network connectivity between the systems before configuring AD or running tests.
 
-## 4. Prepare the VMs
-
-Put all three VMs on the same **NAT** network. Set the hostnames and confirm the clocks are correct.
-
-**Windows Server (PowerShell as Administrator)**
+Windows network check:
 
 ```powershell
-Rename-Computer -NewName "WIN-SRV01" -Restart
-# After the restart
-ipconfig
-# Allow ping and SMB for the lab tests
-Enable-NetFirewallRule -DisplayGroup "File and Printer Sharing"
-# Make sure logon and account events are audited
-auditpol /set /subcategory:"Logon" /success:enable /failure:enable
-auditpol /set /subcategory:"User Account Management" /success:enable /failure:enable
-auditpol /set /subcategory:"Security Group Management" /success:enable /failure:enable
+ipconfig /all
 ```
 
-**Ubuntu Server**
+Linux network check:
 
 ```bash
-sudo hostnamectl set-hostname UBU-SRV01
-sudo apt update && sudo apt upgrade -y
+ip addr
+ip route
+```
+
+If a VM's address changes, update the lab inventory, firewall rules and test commands that refer to it.
+
+## 5. Configure Active Directory
+
+The Windows Server 2025 VM acts as the Domain Controller.
+
+1. Set the server hostname to `DC01`.
+2. Configure its lab network address (`192.168.78.147`).
+3. Install the Active Directory Domain Services role.
+4. Install/configure DNS as part of the domain deployment.
+5. Promote the server to a Domain Controller for the `abhi.tech` domain.
+6. Verify that AD DS and DNS services are running.
+7. Create the required lab users and groups.
+
+### Join the Windows 11 workstation
+
+1. Configure the Windows 11 VM to use the Domain Controller for DNS.
+2. Confirm that `abhi.tech` resolves correctly.
+3. Join Windows 11 to the domain.
+4. Restart and sign in using an authorized domain account.
+5. Verify domain connectivity and authentication.
+
+### Enable security auditing
+
+Configure Advanced Audit Policy on the Domain Controller for the authentication and account-management activities needed by the lab. Relevant categories include logon/logoff, account logon, user account management and security group management.
+
+Verify events locally in **Event Viewer → Windows Logs → Security** before expecting them to appear in Sentinel.
+
+## 6. Prepare Ubuntu
+
+The Ubuntu VM is the Linux server used for SSH and Syslog telemetry.
+
+```bash
+sudo apt update
+sudo apt upgrade -y
 sudo apt install -y openssh-server rsyslog
-sudo systemctl enable --now ssh rsyslog
-sudo ufw allow OpenSSH
+sudo systemctl enable --now ssh
+sudo systemctl enable --now rsyslog
+hostnamectl
+ip addr
+```
+
+The Ubuntu server used in this lab is `abhitech` at `192.168.78.150`.
+
+If UFW is enabled, permit only the lab access required. Example for SSH from the lab subnet:
+
+```bash
+sudo ufw allow from 192.168.78.0/24 to any port 22 proto tcp
 sudo ufw logging on
-sudo ufw enable
-ip a
+sudo ufw status verbose
 ```
 
-![Windows Server IP configuration](images/02-windows-ip.png)
-![Ubuntu Server IP configuration](images/03-ubuntu-ip.png)
+## 7. Prepare Azure
 
-## 5. Prepare Azure
+### Create the resource group
+1. Open **Azure portal → Resource groups → Create**.
+2. Set the name to `RG-SOC-LAB`.
+3. Select `Central India` (`centralindia`).
+4. Create the resource group.
 
-### 5.1 Resource group
+### Register resource providers
+Under **Subscriptions → Resource providers**, check and register the providers required for Azure Arc, Azure Monitor, Log Analytics and Microsoft Sentinel. Registration requirements can vary with the services used.
 
-Portal → **Resource groups** → **Create** → name `rg-homelab`, choose a region near you (for example, Central India).
+### Create Log Analytics and enable Sentinel
+1. Create a Log Analytics workspace named `LAW-SOC-LAB` in `RG-SOC-LAB`.
+2. Select the required region.
+3. Open Microsoft Sentinel.
+4. Select `LAW-SOC-LAB` and enable Sentinel for that workspace.
+5. Confirm that the workspace opens in the Sentinel experience.
 
-### 5.2 Register resource providers
+## 8. Onboard servers with Azure Arc
 
-Portal → **Subscriptions** → your subscription → **Resource providers**. Register:
+### Windows Server
+1. Open **Azure Arc → Machines**.
+2. Start the workflow to add a single server.
+3. Select the subscription, `RG-SOC-LAB`, region and Windows.
+4. Generate the onboarding script.
+5. Transfer it securely to `DC01`.
+6. Run it from an elevated PowerShell session and complete authentication.
 
-- `Microsoft.HybridCompute`
-- `Microsoft.GuestConfiguration`
-- `Microsoft.HybridConnectivity`
-- `Microsoft.Compute`
-- `Microsoft.OperationalInsights`
-- `Microsoft.SecurityInsights`
-- `Microsoft.Insights`
-
-### 5.3 Log Analytics workspace and Sentinel
-
-1. Search **Log Analytics workspaces** → **Create** → name `law-homelab` in `rg-homelab`.
-2. Search **Microsoft Sentinel** → **Create** → select `law-homelab`.
-3. Sentinel can also be opened in the Microsoft Defender portal (`security.microsoft.com`). Menu names differ slightly between the two portals.
-
-![Resource group](images/04-resource-group.png)
-![Sentinel enabled on the workspace](images/05-sentinel.png)
-
-## 6. Onboard Windows Server 2025
-
-1. Portal → **Azure Arc** → **Machines** → **Add/Create** → **Add a machine** → **Add a single server** → **Generate script**.
-2. Select `rg-homelab`, your region, **Windows**, and public endpoint connectivity.
-3. Download the script, copy it to WIN-SRV01 and run it in **PowerShell as Administrator**:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\OnboardingScript.ps1
-```
-
-4. Sign in when prompted.
-5. Verify:
+Verify the agent:
 
 ```powershell
 azcmagent show
 ```
 
-The agent status should be **Connected**.
+Confirm the machine is listed as connected in Azure Arc.
 
-![Arc onboarding script on Windows](images/06-windows-arc-script.png)
-![Windows agent connected](images/07-windows-connected.png)
+### Ubuntu Server
+1. Repeat the Azure Arc single-server onboarding workflow and select Linux.
+2. Generate the Linux onboarding script.
+3. Transfer it securely to Ubuntu.
+4. Run the script with the required permissions and complete authentication.
 
-## 7. Onboard Ubuntu Server
-
-1. Repeat the portal steps above and select **Linux**.
-2. Copy the generated script to UBU-SRV01 and run it:
-
-```bash
-chmod +x OnboardingScript.sh
-sudo ./OnboardingScript.sh
-```
-
-3. Complete the sign-in shown in the terminal.
-4. Verify:
+Verify:
 
 ```bash
 sudo azcmagent show
 ```
 
-5. In the portal, **Azure Arc → Machines** should list both servers as **Connected**.
+Confirm the Ubuntu machine appears as connected in Azure Arc.
 
-![Ubuntu agent connected](images/08-ubuntu-connected.png)
-![Both machines in Azure Arc](images/09-arc-machines.png)
+## 9. Configure AMA and DCRs
 
-## 8. Collect logs
+### Windows Security Events via AMA
+1. In Sentinel, locate the **Windows Security Events via AMA** data connector.
+2. Open its connector configuration and create a DCR.
+3. Select the connected Windows server.
+4. Select the required event collection level/event set.
+5. Confirm the destination workspace and create the rule.
+6. Verify the DCR association and AMA deployment.
 
-Azure Arc only connects the machine to Azure. A **DCR** decides which logs are collected, and it deploys AMA to the selected Arc machines.
+### Syslog via AMA
+1. Locate the **Syslog via AMA** connector.
+2. Create a DCR for the connected Ubuntu server.
+3. Select the required Syslog facilities and severity levels.
+4. Save the rule and verify that the DCR is associated with the machine.
 
-### 8.1 Windows Security events
+### Verify ingestion
 
-1. Sentinel → **Content hub** → install **Windows Security Events**.
-2. **Data connectors** → **Windows Security Events via AMA** → **Open connector page**.
-3. **Create data collection rule** → name `dcr-windows-security`.
-4. Resources: select **WIN-SRV01**. Collect: **Common**.
-
-### 8.2 Linux Syslog
-
-1. **Content hub** → install **Syslog**.
-2. **Data connectors** → **Syslog via AMA** → **Create data collection rule** → name `dcr-linux-syslog`.
-3. Resources: select **UBU-SRV01**.
-4. Set `auth`, `authpriv`, `kern` and `syslog` to **LOG_INFO**.
-
-### 8.3 Verify ingestion
-
-Wait 5–15 minutes, then run in **Logs**:
+Check machine heartbeat:
 
 ```kusto
 Heartbeat
 | summarize LastSeen = max(TimeGenerated) by Computer, OSType
+| order by LastSeen desc
 ```
+
+Check Windows Security data:
 
 ```kusto
 SecurityEvent
-| take 10
+| take 20
 ```
+
+Check Linux Syslog data:
 
 ```kusto
 Syslog
-| take 10
+| take 20
 ```
 
-![Data collection rules](images/10-dcr.png)
-![Heartbeat query result](images/11-heartbeat.png)
+If data is missing, check Arc connectivity, AMA installation, DCR association, event selection, local audit/logging configuration and query time range.
 
-## 9. Test with Kali Linux
+## 10. Generate test telemetry
 
-Take a VM snapshot before testing. Create a test account on each target first.
+Kali Linux is the controlled testing machine. Take VM snapshots first, use dedicated test accounts, confirm target addresses and keep tests limited to the lab.
 
-```powershell
-# Windows
-net user labuser * /add
-```
+### Network scanning
+A limited scan can generate network/firewall telemetry:
 
 ```bash
-# Ubuntu
-sudo adduser labuser
+nmap -sS -sV <LAB_TARGET_IP>
 ```
 
-On Kali, create a short list of deliberately wrong passwords:
+Review the relevant firewall or Syslog data. A scan is not automatically recorded in the Windows Security table; visibility depends on the configured logging source.
 
-```bash
-printf 'Wrong1!\nWrong2!\nWrong3!\nWrong4!\nWrong5!\nWrong6!\n' > wrong.txt
-```
+### Linux authentication testing
+Use a dedicated Ubuntu test account and a controlled set of invalid credentials to generate failed SSH authentication events. Do not use real user passwords. Review the resulting authentication messages in `Syslog`.
 
-### Test 1: Network scan
+### Windows authentication testing
+Use a dedicated Windows lab account to generate controlled failed authentication events against the intended lab service. Verify the local Windows Security events and confirm whether they reach `SecurityEvent`.
 
-```bash
-nmap -sS -sV <UBUNTU_IP> <WINDOWS_IP>   # run with sudo
-```
+### Account and group change testing
+In the isolated Windows lab, create a temporary test account and perform the intended account/group change scenario. Confirm the relevant account-management and group-management events are audited and ingested. Remove the temporary account after testing.
 
-```kusto
-Syslog
-| where Computer =~ "UBU-SRV01" and SyslogMessage has "UFW BLOCK"
-| parse SyslogMessage with * "SRC=" SourceIP " " * "DPT=" DestPort " " *
-| summarize Ports = dcount(DestPort) by SourceIP, bin(TimeGenerated, 5m)
-```
+Use the exact commands and target addresses from your lab notes. Check every target IP before executing a test.
 
-> Windows does not log port scans in the Security log by default, so this detection covers Ubuntu only.
+## 11. KQL detection and investigation
 
-### Test 2: Failed SSH logins (Ubuntu)
+Kusto Query Language (KQL) is used to filter, project, summarize and investigate telemetry.
 
-```bash
-hydra -l labuser -P wrong.txt -t 4 ssh://<UBUNTU_IP>
-```
-
-```kusto
-Syslog
-| where Computer =~ "UBU-SRV01" and SyslogMessage has "Failed password"
-| project TimeGenerated, Computer, SyslogMessage
-| order by TimeGenerated desc
-```
-
-### Test 3: Failed network logons (Windows)
-
-```bash
-nxc smb <WINDOWS_IP> -u labuser -p wrong.txt
-```
+### Failed Windows logons — Event ID 4625
 
 ```kusto
 SecurityEvent
 | where EventID == 4625
-| summarize Attempts = count() by Computer, TargetAccount, IpAddress, bin(TimeGenerated, 5m)
+| project TimeGenerated, Computer, TargetAccount, IpAddress, Activity
+| order by TimeGenerated desc
 ```
 
-### Test 4: New local administrator (Windows)
+Summarize repeated failures:
 
-Run on WIN-SRV01 to simulate persistence:
-
-```powershell
-net user backdoor-test * /add
-net localgroup administrators backdoor-test /add
+```kusto
+SecurityEvent
+| where EventID == 4625
+| summarize FailedAttempts = count()
+    by Computer, TargetAccount, IpAddress, bin(TimeGenerated, 5m)
+| order by FailedAttempts desc
 ```
+
+### Linux SSH failures
+
+```kusto
+Syslog
+| where SyslogMessage has "Failed password"
+| project TimeGenerated, Computer, HostName, ProcessName, SyslogMessage
+| order by TimeGenerated desc
+```
+
+### Account and group changes
 
 ```kusto
 SecurityEvent
 | where EventID in (4720, 4732)
-| project TimeGenerated, Computer, EventID, Activity, SubjectAccount, TargetAccount, MemberSid
+| project TimeGenerated, Computer, EventID,
+          Activity, SubjectAccount, TargetAccount, MemberSid
+| order by TimeGenerated desc
 ```
 
-Remove the account afterwards: `net user backdoor-test /delete`
+Validate event IDs and field availability against the data actually ingested in your workspace. The audit policy and DCR determine what is available.
 
-| Test | Evidence | MITRE ATT&CK |
+### Create a Sentinel scheduled analytics rule
+
+1. Open **Microsoft Sentinel → Analytics**.
+2. Create a **Scheduled query rule**.
+3. Add a KQL query that has been validated against the workspace data.
+4. Configure the schedule, lookback period, severity and entity mappings.
+5. Enable incident creation where appropriate.
+6. Save the rule and repeat the controlled test.
+7. Check the alert and incident separately.
+
+A query returning rows does not, by itself, prove that an analytics rule created an alert or incident. Validate each stage.
+
+## 12. SOC investigation workflow
+
+1. **Telemetry validation:** confirm the relevant Windows or Linux events reached Log Analytics.
+2. **Detection:** run KQL to identify suspicious activity.
+3. **Alert triage:** review the alert, timestamp, host, account and source IP where available.
+4. **Incident investigation:** correlate related events and determine whether the activity matches the controlled test.
+5. **Evidence collection:** save relevant query results, event details and alert/incident screenshots.
+6. **Conclusion:** record what the evidence proves and what remains unverified.
+7. **Cleanup:** remove temporary test accounts and files and restore the lab state.
+
+For each case, document the scenario, time range, source, target, account, evidence, query/rule, outcome and investigation conclusion.
+
+## 13. Results and evidence
+
+The project included three detection scenarios. Based on the evidence reviewed, **two detections were fully evidenced and one was partially evidenced**. Do not describe all scenarios as fully validated unless the corresponding event, detection and alert/incident evidence supports that claim.
+
+| Validation area | Evidence to retain | Status |
 |---|---|---|
-| Network scan | UFW BLOCK in Syslog | T1046 |
-| SSH password guessing | Failed password in Syslog | T1110.001 |
-| SMB password guessing | Event ID 4625 | T1110.001 |
-| New admin account | Event IDs 4720, 4732 | T1136.001, T1098 |
+| Windows/Linux telemetry | Heartbeat, `SecurityEvent` and `Syslog` results | Add evidence from the workspace |
+| Detection scenario 1 | Test activity, ingested event and detection output | Fully evidenced |
+| Detection scenario 2 | Test activity, ingested event and detection output | Fully evidenced |
+| Detection scenario 3 | Available test and investigation evidence | Partially evidenced |
 
-![Nmap scan from Kali](images/12-nmap.png)
-![SSH test and query result](images/13-ssh-test.png)
-![Event 4625 results](images/14-4625.png)
-![New admin events](images/15-new-admin.png)
+Add the exact scenario names and screenshots from your evidence folder before publishing. Suggested repository structure:
 
-## 10. Create alert rules
-
-1. Sentinel → **Analytics** → **Create** → **Scheduled query rule**.
-2. Example: *Multiple failed Windows logons*, severity **Medium**.
-
-```kusto
-SecurityEvent
-| where EventID == 4625
-| summarize Attempts = count() by Computer, TargetAccount, IpAddress
-| where Attempts >= 5
+```text
+evidence/
+├── 01-vmware-lab/
+├── 02-active-directory/
+├── 03-azure-resources/
+├── 04-azure-arc/
+├── 05-ama-dcr/
+├── 06-log-ingestion/
+├── 07-kali-test-activity/
+├── 08-kql-detections/
+└── 09-alerts-incidents/
 ```
 
-3. Run every **5 minutes**, look back **10 minutes**.
-4. Map entities: Account → `TargetAccount`, Host → `Computer`, IP → `IpAddress`.
-5. Enable incident creation, repeat Test 3, and check **Incidents**.
+Ensure screenshots do not expose passwords, tokens, subscription secrets, personal information or unrelated tenant details.
 
-![Analytics rule](images/16-analytics-rule.png)
-![Incident created](images/17-incident.png)
+## 14. Troubleshooting
 
-## 11. Troubleshooting
-
-| Problem | What to check |
+| Problem | Checks |
 |---|---|
-| Arc shows Disconnected | Internet, DNS and time sync; run `azcmagent check` |
-| No Heartbeat | DCR is associated with the machine; AMA appears under the machine's **Extensions** |
-| No SecurityEvent data | Used the Sentinel connector (not a generic Windows event DCR); audit policy enabled |
-| No Syslog data | `rsyslog` is running; facilities are set in the DCR |
-| SMB test fails to connect | Windows firewall rule; correct IP; same VM network |
+| Arc machine disconnected | Internet, DNS, time sync, agent health and onboarding status |
+| Arc connected but no logs | AMA deployment, DCR association, selected data sources and destination |
+| No Windows Security events | Advanced Audit Policy, local Security log and Windows Security Events via AMA |
+| No Linux Syslog | `rsyslog`, SSH logging, DCR facilities and severity |
+| KQL returns no rows | Table, time range, hostname filter, event generation and ingestion delay |
+| Query works but no incident | Analytics rule enabled state, schedule, threshold, entity mappings and incident settings |
+| Test traffic cannot reach target | Correct IP, VMware network, routing and host firewall |
 
-## 12. Cleanup and cost control
+## 15. Security and cost control
 
-- Arc onboarding itself has no charge for basic management, but **log ingestion, Sentinel and some add-on services are billed**.
-- Set a budget alert under **Cost Management → Budgets**.
-- When finished: run `azcmagent disconnect` on each server, delete the DCRs, then delete `rg-homelab`.
-- Remove all test accounts.
+- Use dedicated lab accounts and never test with personal or production credentials.
+- Test only systems you own or are explicitly authorized to assess.
+- Do not commit secrets, tokens, private keys or sensitive onboarding scripts to GitHub.
+- Review Azure Cost Management: Log Analytics ingestion, Sentinel and related services can incur charges.
+- Stop/deallocate resources when they are not needed, where appropriate.
+- Remove temporary test accounts and test files.
+- Disconnect Arc machines and remove unused DCRs/extensions/resources when permanently cleaning up the lab.
 
-## 13. Results and lessons learned
+## 16. Skills and future improvements
 
-| Test | Detected? | Alert fired? | Notes |
-|---|---|---|---|
-| Network scan | | | |
-| SSH password guessing | | | |
-| SMB password guessing | | | |
-| New admin account | | | |
+| Area | Skills / technologies |
+|---|---|
+| Virtualization | VMware Workstation, VM networking |
+| Windows | Windows Server 2025, Windows 11 Enterprise |
+| Identity | AD DS, DNS, domain authentication, security auditing |
+| Linux | Ubuntu Server, SSH, Syslog, UFW |
+| Hybrid cloud | Microsoft Azure, Azure Arc |
+| Monitoring | Azure Monitor Agent, Data Collection Rules |
+| SIEM | Microsoft Sentinel, Log Analytics |
+| Detection engineering | KQL, event filtering, aggregation, scheduled analytics |
+| Security testing | Kali Linux, Nmap, controlled authentication testing |
+| SOC operations | Telemetry validation, alert triage, incident investigation, evidence documentation |
 
-**What I learned**
+### Future improvements
+- Add Microsoft Defender for Endpoint telemetry where licensing and lab access permit.
+- Deploy Sysmon for richer Windows endpoint telemetry.
+- Explore Linux auditd collection and detections.
 
-- _Add your notes here_
-
-**Future improvements**
-
-- Microsoft Defender for Endpoint / Defender for Servers
-- Sysmon on Windows and auditd on Ubuntu
-- Sentinel workbooks and automation rules
+- 
+- Create additional Sentinel analytics rules and workbooks.
+- Add automation rules and Logic Apps playbooks for selected response workflows.
+- Map detections to relevant MITRE ATT&CK techniques.
+- Standardize incident notes and evidence capture.
 
 ---
 
+## Project summary
+
+This project demonstrates how an on-premises-style lab can be connected to Azure for centralized monitoring and security operations. It combines Active Directory, Windows and Linux administration, Azure Arc onboarding, AMA/DCR-based telemetry collection, KQL detection development and controlled security testing.
+
+**Project period:** 14–17 December 2026  
+**Environment:** VMware Workstation + Microsoft Azure  
+**SIEM:** Microsoft Sentinel  
 **Author:** Anilnayak Bhukya
